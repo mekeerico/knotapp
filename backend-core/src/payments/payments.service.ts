@@ -19,6 +19,9 @@ export class PaymentsService {
   private readonly revenueCatSecretKey = process.env.REVENUECAT_SECRET_API_KEY || '';
   // Optional: value set in RevenueCat dashboard -> Integrations -> Webhooks -> Authorization header
   private readonly revenueCatWebhookAuth = process.env.REVENUECAT_WEBHOOK_AUTH || '';
+  // Reject Google Play / RevenueCat sandbox ("Test card, always approves") purchases in production unless explicitly enabled
+  private readonly allowRevenueCatSandbox =
+    (process.env.ALLOW_REVENUECAT_SANDBOX || '').trim().toLowerCase() === 'true';
 
   private static readonly TIER_RANK: Record<string, number> = { Premium: 1, Elite: 2, Executive: 3 };
 
@@ -253,24 +256,55 @@ export class PaymentsService {
     const now = Date.now();
     const entitlements: Record<string, any> = subscriber?.entitlements || {};
     const subscriptions: Record<string, any> = subscriber?.subscriptions || {};
+    const nonSubscriptions: Record<string, any> = subscriber?.non_subscriptions || {};
 
-    let best: { tier: string; rank: number; productId: string; purchaseDate?: string; expiresDate?: string | null } | null = null;
+    let sawSandboxEntitlement = false;
+    let best: {
+      tier: string;
+      rank: number;
+      productId: string;
+      isSandbox: boolean;
+      purchaseDate?: string;
+      expiresDate?: string | null;
+    } | null = null;
+
     for (const [entitlementId, ent] of Object.entries(entitlements)) {
       const expiry = ent?.grace_period_expires_date || ent?.expires_date;
       const isActive = expiry == null || new Date(expiry).getTime() > now;
       if (!isActive) continue;
 
       const productId: string = ent?.product_identifier || '';
+      const sub = this.findMatchingSubscription(subscriptions, ent);
+      const nonSubList = Array.isArray(nonSubscriptions[productId]) ? nonSubscriptions[productId] : [];
+      const isNonSubSandbox =
+        nonSubList.length > 0 && nonSubList.every((item: any) => item?.is_sandbox === true);
+      const isSandbox =
+        ent?.is_sandbox === true || sub?.is_sandbox === true || isNonSubSandbox;
+
+      if (isSandbox && !this.allowRevenueCatSandbox) {
+        sawSandboxEntitlement = true;
+        console.warn(
+          `[RevenueCat] Ignoring SANDBOX test purchase for user ${userId} (entitlement="${entitlementId}", product="${productId}"). Real payment required.`,
+        );
+        continue;
+      }
+
       const tier = this.resolveTier(entitlementId, productId);
       if (!tier) continue;
       const rank = PaymentsService.TIER_RANK[tier];
       if (!best || rank > best.rank) {
-        best = { tier, rank, productId, purchaseDate: ent?.purchase_date, expiresDate: expiry ?? null };
+        best = {
+          tier,
+          rank,
+          productId,
+          isSandbox,
+          purchaseDate: ent?.purchase_date,
+          expiresDate: expiry ?? null,
+        };
       }
     }
 
     if (best) {
-      const sub = subscriptions[best.productId] || subscriptions[best.productId.split(':')[0]] || {};
       const lowered = best.productId.toLowerCase();
       const period = lowered.includes('annual') || lowered.includes('year') ? 'annual' : 'monthly';
 
@@ -286,15 +320,20 @@ export class PaymentsService {
         },
       });
       console.log(
-        `[RevenueCat] Verified ${best.tier} for ${userId} (product ${best.productId}${sub.is_sandbox ? ', SANDBOX' : ''})`,
+        `[RevenueCat] Verified ${best.tier} for ${userId} (product ${best.productId}${best.isSandbox ? ', SANDBOX-ALLOWED' : ''})`,
       );
-      return { active: true, isPremium: true, subscriptionTier: best.tier, expiresAt: best.expiresDate ?? null };
+      return {
+        active: true,
+        isPremium: true,
+        subscriptionTier: best.tier,
+        expiresAt: best.expiresDate ?? null,
+        sandboxIgnored: false,
+      };
     }
 
-    // No active store entitlement. Revoke premium that was granted via Google Play,
-    // or that was set without any recorded payment (e.g. by the old client-side
-    // bug that flagged users premium without charging them). Paystack/web
-    // subscribers are left untouched.
+    // No active production store entitlement. Revoke premium that was granted via
+    // Google Play (including prior sandbox test-card purchases) or set without any
+    // recorded payment. Paystack/web subscribers are left untouched.
     const hadUnverifiedPremium =
       (user.isPremium || (user.subscriptionTier || 'Essential') !== 'Essential') &&
       (user.subscriptionSource === 'google_play' ||
@@ -310,11 +349,41 @@ export class PaymentsService {
           subscriptionExpiresAt: null,
         },
       });
-      console.log(`[RevenueCat] No active entitlement for ${userId}; premium revoked.`);
-      return { active: false, isPremium: false, subscriptionTier: 'Essential' };
+      console.log(
+        `[RevenueCat] No active paid entitlement for ${userId}${sawSandboxEntitlement ? ' (sandbox test purchase rejected)' : ''}; premium revoked.`,
+      );
+      return {
+        active: false,
+        isPremium: false,
+        subscriptionTier: 'Essential',
+        sandboxIgnored: sawSandboxEntitlement,
+      };
     }
 
-    return { active: false, isPremium: user.isPremium, subscriptionTier: user.subscriptionTier };
+    return {
+      active: false,
+      isPremium: user.isPremium,
+      subscriptionTier: user.subscriptionTier,
+      sandboxIgnored: sawSandboxEntitlement,
+    };
+  }
+
+  private findMatchingSubscription(subscriptions: Record<string, any>, ent: any): any | null {
+    const productId: string = ent?.product_identifier || '';
+    if (!productId) return null;
+    const planId: string | undefined = ent?.product_plan_identifier || undefined;
+    const baseId = productId.split(':')[0];
+
+    if (subscriptions[productId]) return subscriptions[productId];
+    if (planId && subscriptions[`${baseId}:${planId}`]) return subscriptions[`${baseId}:${planId}`];
+    if (subscriptions[baseId]) return subscriptions[baseId];
+
+    for (const [key, sub] of Object.entries(subscriptions)) {
+      if (key === baseId || key.startsWith(`${baseId}:`)) {
+        return sub;
+      }
+    }
+    return null;
   }
 
   private resolveTier(entitlementId: string, productId: string): 'Premium' | 'Elite' | 'Executive' | null {

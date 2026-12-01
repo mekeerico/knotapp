@@ -181,11 +181,19 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
   /// Server-verified subscription refresh. Returns the refreshed user, or throws
   /// if the server could not verify (callers must then NOT show "subscribed").
-  Future<UserModel> syncSubscription() async {
-    await _repo.syncSubscription();
+  Future<({UserModel user, bool sandboxIgnored})> syncSubscriptionWithDetails() async {
+    final syncResult = await _repo.syncSubscription();
     final user = await _repo.getProfile();
     if (mounted) state = state.copyWith(user: user);
-    return user;
+    return (
+      user: user,
+      sandboxIgnored: syncResult['sandboxIgnored'] == true,
+    );
+  }
+
+  Future<UserModel> syncSubscription() async {
+    final res = await syncSubscriptionWithDetails();
+    return res.user;
   }
 
   /// Background reconciliation on launch: revokes premium that isn't backed by an

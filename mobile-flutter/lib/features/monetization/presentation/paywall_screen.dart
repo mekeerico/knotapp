@@ -132,12 +132,17 @@ class _PaywallScreenState extends ConsumerState<PaywallScreen> {
       }
 
       // Only the backend (after verifying with RevenueCat/Google) can grant premium.
-      final updated = await ref.read(authProvider.notifier).syncSubscription();
+      final syncRes = await ref.read(authProvider.notifier).syncSubscriptionWithDetails();
+      final updated = syncRes.user;
       final rank = _getCurrentTierRank(updated.subscriptionTier, updated.isPremium);
       if (rank >= tierIndex) {
         _toast(
           '🌟 ${updated.subscriptionTier} Registry Activated! Welcome to VIP Alignment.',
           success: true,
+        );
+      } else if (syncRes.sandboxIgnored) {
+        _toast(
+          'Test-card (sandbox) purchase detected. Live subscriptions require a real payment method.',
         );
       } else {
         _toast(
