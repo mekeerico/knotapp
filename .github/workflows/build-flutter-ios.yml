@@ -2,14 +2,6 @@ name: Build Flutter iOS App (IPA & Archive)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - 'mobile-flutter/ios/**'
-      - 'mobile-flutter/lib/**'
-      - 'mobile-flutter/pubspec.yaml'
-      - '.github/workflows/build-flutter-ios.yml'
 
 jobs:
   build-ios:
